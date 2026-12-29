@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"slices"
 
 	"github.com/ollama/ollama/api"
 	"github.com/ollama/ollama/fs/gguf"
@@ -94,6 +95,47 @@ func parseFromModel(ctx context.Context, name model.Name, fn func(api.ProgressRe
 
 	layers, err = groupManifestSplitGGUFLayers(layers)
 	return layers, config, err
+}
+
+// draftLayersFromModel returns the GGUF weights of the model named by ref as
+// draft layers, pulling the model if needed. The referenced model's other
+// layers, such as its template and parameters, do not apply to a draft.
+func draftLayersFromModel(ctx context.Context, ref string, baseLayers []*modelLayer, fn func(api.ProgressResponse)) ([]*modelLayer, error) {
+	draftRef, err := parseAndValidateModelRef(ref)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %s", errInvalidDraftFrom, ref)
+	}
+	if draftRef.Source == modelSourceCloud {
+		return nil, fmt.Errorf("%w: %s", errDraftFromCloud, ref)
+	}
+
+	layers, _, err := parseFromModel(ctx, draftRef.Name, fn)
+	if err != nil {
+		return nil, fmt.Errorf("draft model %s: %w", ref, err)
+	}
+
+	const mediaTypeModel = "application/vnd.ollama.image.model"
+	var draftLayers []*modelLayer
+	for _, layer := range layers {
+		if layer.MediaType != mediaTypeModel {
+			continue
+		}
+		if slices.ContainsFunc(baseLayers, func(base *modelLayer) bool {
+			return base.MediaType == mediaTypeModel && base.Digest == layer.Digest
+		}) {
+			return nil, fmt.Errorf("%w: %s", errDraftFromSameModel, ref)
+		}
+
+		layer.MediaType = manifest.MediaTypeImageDraft
+		for i := range layer.splitLayers {
+			layer.splitLayers[i].MediaType = manifest.MediaTypeImageDraft
+		}
+		draftLayers = append(draftLayers, layer)
+	}
+	if len(draftLayers) == 0 {
+		return nil, fmt.Errorf("%w: %s", errDraftFromNotGGUF, ref)
+	}
+	return draftLayers, nil
 }
 
 func detectChatTemplate(layers []*modelLayer) ([]*modelLayer, error) {

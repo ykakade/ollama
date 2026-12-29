@@ -97,8 +97,17 @@ func (f Modelfile) CreateRequest(relativeDir string) (*api.CreateRequest, error)
 			}
 
 			digestMap, err := fileDigestMapForPaths(paths)
-			if err != nil {
+			if errors.Is(err, os.ErrNotExist) && isDraftModelRef(c.Args) {
+				if req.DraftFrom != "" || len(req.DraftFiles) > 0 {
+					return nil, errMultipleDrafts
+				}
+				req.DraftFrom = c.Args
+				continue
+			} else if err != nil {
 				return nil, err
+			}
+			if req.DraftFrom != "" {
+				return nil, errMultipleDrafts
 			}
 			for _, path := range paths {
 				if err := rejectMatchingLocalPath("DRAFT", path, modelPaths); err != nil {
@@ -185,6 +194,21 @@ func (f Modelfile) CreateRequest(relativeDir string) (*api.CreateRequest, error)
 	}
 
 	return req, nil
+}
+
+// isDraftModelRef reports whether a DRAFT argument that matches no local file
+// names a model. Arguments that name a weights file are left as paths so that a
+// mistyped filename is reported as missing instead of being pulled.
+func isDraftModelRef(s string) bool {
+	name := model.ParseName(s)
+	if !name.IsValid() {
+		return false
+	}
+	switch strings.ToLower(filepath.Ext(name.Model)) {
+	case ".gguf", ".bin", ".safetensors":
+		return false
+	}
+	return true
 }
 
 func expandPaths(path, relativeDir string) ([]string, error) {
@@ -468,6 +492,7 @@ const (
 
 var (
 	errMissingFrom        = errors.New("no FROM line")
+	errMultipleDrafts     = errors.New("a DRAFT model reference cannot be combined with another DRAFT")
 	errInvalidMessageRole = errors.New("message role must be one of \"system\", \"user\", or \"assistant\"")
 	errInvalidCommand     = errors.New("command must be one of \"from\", \"license\", \"template\", \"system\", \"adapter\", \"draft\", \"renderer\", \"parser\", \"parameter\", \"message\", \"requires\", or \"capability\"")
 )

@@ -2190,6 +2190,23 @@ func TestCreateRequestFileNamesPreservesRelativeModelDirectoryLayout(t *testing.
 	}
 }
 
+func TestCreateHandlerDraftQuantizeRejectsModelReference(t *testing.T) {
+	modelfile := filepath.Join(t.TempDir(), "Modelfile")
+	if err := os.WriteFile(modelfile, []byte("FROM base\nDRAFT hf.co/team/drafter:Q4_K_M\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	cmd := &cobra.Command{}
+	cmd.Flags().String("file", modelfile, "")
+	cmd.Flags().String("draft-quantize", "mxfp8", "")
+	cmd.SetContext(t.Context())
+
+	err := CreateHandler(cmd, []string{"test-model"})
+	if err == nil || !strings.Contains(err.Error(), "only supported for safetensors imports") {
+		t.Fatalf("error = %v, want draft quantization unsupported", err)
+	}
+}
+
 func TestCreateHandlerDraftQuantizeRequiresDraft(t *testing.T) {
 	dir := t.TempDir()
 	modelfile := filepath.Join(dir, "Modelfile")

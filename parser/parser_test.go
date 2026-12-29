@@ -88,6 +88,61 @@ DRAFT ./draft.gguf
 	assert.Contains(t, req.DraftFiles, draft)
 }
 
+func TestCreateRequestDraftModelReference(t *testing.T) {
+	for _, tt := range []struct {
+		name    string
+		draft   string
+		want    string
+		wantErr error
+	}{
+		{name: "hugging face", draft: "DRAFT hf.co/team/drafter-GGUF:Q4_K_M", want: "hf.co/team/drafter-GGUF:Q4_K_M"},
+		{name: "hugging face filename tag", draft: "DRAFT hf.co/team/drafter-GGUF:drafter-Q4_K_M.gguf", want: "hf.co/team/drafter-GGUF:drafter-Q4_K_M.gguf"},
+		{name: "library", draft: "DRAFT drafter", want: "drafter"},
+		{name: "version in name", draft: "DRAFT qwen2.5:0.5b", want: "qwen2.5:0.5b"},
+		{name: "missing relative file", draft: "DRAFT ./draft.gguf", wantErr: os.ErrNotExist},
+		{name: "missing bare file", draft: "DRAFT draft.gguf", wantErr: os.ErrNotExist},
+		{name: "missing nested file", draft: "DRAFT drafts/draft.GGUF", wantErr: os.ErrNotExist},
+		{name: "missing relative directory", draft: "DRAFT ./assistant", wantErr: os.ErrNotExist},
+		{name: "missing parent directory", draft: "DRAFT ../assistant", wantErr: os.ErrNotExist},
+		{name: "missing absolute path", draft: "DRAFT /missing/assistant", wantErr: os.ErrNotExist},
+		{name: "missing glob", draft: "DRAFT draft-*", wantErr: os.ErrNotExist},
+		{name: "two references", draft: "DRAFT one\nDRAFT two", wantErr: errMultipleDrafts},
+		{name: "reference after file", draft: "DRAFT ./local.gguf\nDRAFT two", wantErr: errMultipleDrafts},
+		{name: "file after reference", draft: "DRAFT one\nDRAFT ./local.gguf", wantErr: errMultipleDrafts},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			dir := t.TempDir()
+			require.NoError(t, os.WriteFile(filepath.Join(dir, "local.gguf"), []byte("draft"), 0o644))
+
+			modelfile, err := ParseFile(strings.NewReader("FROM base\n" + tt.draft + "\n"))
+			require.NoError(t, err)
+
+			req, err := modelfile.CreateRequest(dir)
+			if tt.wantErr != nil {
+				require.ErrorIs(t, err, tt.wantErr)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, tt.want, req.DraftFrom)
+			assert.Empty(t, req.DraftFiles)
+		})
+	}
+}
+
+func TestCreateRequestDraftPrefersLocalFile(t *testing.T) {
+	dir := t.TempDir()
+	draft := filepath.Join(dir, "drafter")
+	require.NoError(t, os.WriteFile(draft, []byte("draft"), 0o644))
+
+	modelfile, err := ParseFile(strings.NewReader("FROM base\nDRAFT drafter\n"))
+	require.NoError(t, err)
+
+	req, err := modelfile.CreateRequest(dir)
+	require.NoError(t, err)
+	assert.Empty(t, req.DraftFrom)
+	assert.Contains(t, req.DraftFiles, draft)
+}
+
 func TestCreateRequestDraftRejectsSameFile(t *testing.T) {
 	dir := t.TempDir()
 	model := filepath.Join(dir, "model.gguf")

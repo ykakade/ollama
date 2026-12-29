@@ -1239,6 +1239,14 @@ func TestCreateManifestListRejectsInvalidRequests(t *testing.T) {
 			wantError: "cannot be combined",
 		},
 		{
+			name: "draft from",
+			req: api.CreateRequest{
+				List:      []string{"test-gguf", "test-safetensors"},
+				DraftFrom: "drafter",
+			},
+			wantError: "cannot be combined",
+		},
+		{
 			name: "template",
 			req: api.CreateRequest{
 				List:     []string{"test-gguf", "test-safetensors"},

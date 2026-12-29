@@ -1464,6 +1464,9 @@ components:
           additionalProperties:
             type: string
           description: Draft source file names mapped to their SHA-256 digests
+        draft_from:
+          type: string
+          description: Existing GGUF model to use as the draft model. It is pulled if it is not available locally. Cannot be combined with `draft_files`.
         license:
           oneOf:
             - type: string

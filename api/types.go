@@ -876,6 +876,11 @@ type CreateRequest struct {
 	// DraftFiles maps draft source file names to their SHA-256 digests.
 	DraftFiles map[string]string `json:"draft_files,omitempty"`
 
+	// DraftFrom is the name of an existing GGUF model to use as the draft model.
+	// It is pulled if it is not available locally and cannot be combined with
+	// DraftFiles.
+	DraftFrom string `json:"draft_from,omitempty"`
+
 	// Adapters is a map of LoRA adapters to include when creating the model.
 	//
 	// Deprecated: LoRA adapters are no longer supported.

@@ -45,6 +45,12 @@ var (
 	errNeitherFromOrFiles     = errors.New("neither 'from' or 'files' was specified")
 	errFilePath               = errors.New("file path must be relative")
 	errRemoteDraftUnsupported = errors.New("DRAFT cannot be used with remote models")
+	errInvalidDraftFrom       = errors.New("invalid DRAFT model name")
+	errDraftSources           = errors.New("draft_from cannot be combined with draft_files")
+	errDraftFromSafetensors   = errors.New("DRAFT model references are not supported for safetensors imports")
+	errDraftFromCloud         = errors.New("DRAFT cannot reference a cloud model")
+	errDraftFromNotGGUF       = errors.New("DRAFT must reference a GGUF model")
+	errDraftFromSameModel     = errors.New("DRAFT must not reference the same model as FROM")
 	errSafetensorsFrom        = errors.New("safetensors imports do not support FROM model overlays")
 	errInvalidSplitGGUF       = errors.New("invalid split GGUF")
 	errMixedModelTypes        = errors.New("mixed model file types")
@@ -112,7 +118,11 @@ func (s *Server) CreateHandler(c *gin.Context) {
 		c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
-	if r.DraftQuantize != "" && len(r.DraftFiles) == 0 {
+	if r.DraftFrom != "" && len(r.DraftFiles) > 0 {
+		c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{"error": errDraftSources.Error()})
+		return
+	}
+	if r.DraftQuantize != "" && len(r.DraftFiles) == 0 && r.DraftFrom == "" {
 		c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{"error": "--draft-quantize requires a DRAFT model"})
 		return
 	}
@@ -280,7 +290,7 @@ func (s *Server) CreateHandler(c *gin.Context) {
 			return
 		}
 
-		if remote && len(r.DraftFiles) > 0 {
+		if remote && (len(r.DraftFiles) > 0 || r.DraftFrom != "") {
 			send(gin.H{"error": errRemoteDraftUnsupported.Error(), "status": http.StatusBadRequest})
 			return
 		}
@@ -300,7 +310,26 @@ func (s *Server) CreateHandler(c *gin.Context) {
 			}
 		}
 
+		if r.DraftFrom != "" {
+			draftLayers, err = draftLayersFromModel(reqCtx, r.DraftFrom, baseLayers, fn)
+			if err != nil {
+				for _, badReq := range []error{errInvalidDraftFrom, errDraftFromCloud, errDraftFromNotGGUF, errDraftFromSameModel} {
+					if errors.Is(err, badReq) {
+						send(gin.H{"error": err.Error(), "status": http.StatusBadRequest})
+						return
+					}
+				}
+				send(gin.H{"error": err.Error()})
+				return
+			}
+		}
+
 		if len(draftLayers) > 0 {
+			// A new draft replaces the one inherited from FROM. Keeping both
+			// would load the new draft as an extra shard of the old one.
+			baseLayers = slices.DeleteFunc(baseLayers, func(layer *modelLayer) bool {
+				return layer.MediaType == manifest.MediaTypeImageDraft
+			})
 			baseLayers = append(baseLayers, draftLayers...)
 		}
 
@@ -749,6 +778,9 @@ func validateCreateFilePath(filePath string) error {
 }
 
 func validateCreateOptions(r api.CreateRequest, modelType string) error {
+	if modelType == "safetensors" && r.DraftFrom != "" {
+		return errDraftFromSafetensors
+	}
 	quantize := cmp.Or(r.Quantize, r.Quantization)
 	if modelType == "gguf" || (modelType == "" && r.From != "") {
 		if quantize != "" {
@@ -1085,7 +1117,7 @@ func validateCreateManifestListRequest(r api.CreateRequest) error {
 	}
 
 	switch {
-	case r.From != "", r.RemoteHost != "", len(r.Files) > 0, len(r.DraftFiles) > 0:
+	case r.From != "", r.RemoteHost != "", len(r.Files) > 0, len(r.DraftFiles) > 0, r.DraftFrom != "":
 		return newManifestListRequestError("manifest list creation cannot be combined with model creation options")
 	case r.Template != "", r.System != "", r.License != nil, len(r.Parameters) > 0, len(r.Messages) > 0:
 		return newManifestListRequestError("manifest list creation cannot be combined with model creation options")
