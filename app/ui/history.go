@@ -145,10 +145,16 @@ func (h *history) read(id string) (chat, []Block, []api.Message, error) {
 		return chat{}, nil, nil, err
 	}
 	info := chat{ID: c.ID, Title: c.Title, Folder: c.Folder, Mode: mode(c.ApprovalMode), Created: c.CreatedAt, Updated: c.CreatedAt, Pinned: c.Pinned, Archived: c.Archived}
-	if len(c.Messages) > 0 {
-		info.First = gist(c.Messages[0].Content)
+	for _, m := range c.Messages {
+		if m.Role == "user" {
+			info.First = gist(m.Content)
+			break
+		}
 	}
 	for _, m := range c.Messages {
+		if emptyAssistant(m) {
+			continue
+		}
 		if m.Model != "" {
 			info.Model = m.Model
 		}
@@ -287,6 +293,12 @@ func toChat(c chat, blocks []Block) store.Chat {
 	return chat
 }
 
+// emptyAssistant says an assistant message has nothing in it, as the Ollama
+// app kept while switching models or checking for an update.
+func emptyAssistant(m store.Message) bool {
+	return m.Role == "assistant" && m.Content == "" && m.Thinking == "" && len(m.ToolCalls) == 0
+}
+
 // toBlocks turns a chat's messages back into blocks: the ones this app
 // keeps, and the ones the Ollama app kept before it, whose turns get the
 // end block it didn't keep.
@@ -308,6 +320,9 @@ func toBlocks(messages []store.Message, web pages) []Block {
 		}
 	}
 	for _, m := range messages {
+		if emptyAssistant(m) {
+			continue
+		}
 		at := m.CreatedAt
 		if m.Role != "user" {
 			model, replied = cmp.Or(m.Model, model), at

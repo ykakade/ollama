@@ -200,6 +200,174 @@ func TestHistoryReadsOldChats(t *testing.T) {
 	}
 }
 
+// TestHistorySkipsEmptyAssistantRows checks that empty assistant rows the
+// Ollama app kept while switching models don't change which model or when a
+// real reply ended, and don't come back as blocks or on a round trip.
+func TestHistorySkipsEmptyAssistantRows(t *testing.T) {
+	st := &store.Store{DBPath: filepath.Join(t.TempDir(), "db.sqlite")}
+	defer st.Close()
+	at := time.Now().Add(-time.Hour).Truncate(time.Second)
+	reply := at.Add(time.Minute)
+	cancelled := at.Add(2 * time.Minute)
+	if err := st.SetChat(store.Chat{ID: "old", CreatedAt: at, Messages: []store.Message{
+		{Role: "user", Content: "hi", CreatedAt: at, UpdatedAt: at},
+		{Role: "assistant", Content: "Hello.", Model: "gemma4:12b", CreatedAt: reply, UpdatedAt: reply},
+		{Role: "assistant", Model: "glm-5.4:cloud", CreatedAt: cancelled, UpdatedAt: cancelled},
+	}}, 0); err != nil {
+		t.Fatal(err)
+	}
+	h := newHistory(st)
+	info, blocks, said, err := h.read("old")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := blockKinds(blocks); got != "user text end" {
+		t.Fatalf("blocks = %s, want user text end", got)
+	}
+	if e := blocks[len(blocks)-1]; e.Model != "gemma4:12b" || !e.Local || e.Time != reply.UnixMilli() {
+		t.Errorf("end = %+v, want gemma4:12b local at %v", e, reply)
+	}
+	if info.First != "hi" || info.Model != "gemma4:12b" || !info.Updated.Equal(reply) {
+		t.Errorf("summary = %+v, want first hi, model gemma4:12b, updated %v", info, reply)
+	}
+	if len(said) != 2 || said[0].Content != "hi" || said[1].Content != "Hello." {
+		t.Errorf("the model sees %+v", said)
+	}
+	if list := h.list(); len(list) != 1 || list[0].Model != "gemma4:12b" || !list[0].Updated.Equal(reply) {
+		t.Errorf("list = %+v, want gemma4:12b updated %v", list, reply)
+	}
+
+	// Reloading what was saved mustn't bring back an empty reply.
+	if err := st.SetChat(toChat(info, blocks), 0); err != nil {
+		t.Fatal(err)
+	}
+	again, againBlocks, againSaid, err := h.read("old")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(againBlocks, blocks) {
+		a, _ := json.MarshalIndent(againBlocks, "", " ")
+		b, _ := json.MarshalIndent(blocks, "", " ")
+		t.Errorf("round trip blocks came back as\n%s\nnot\n%s", a, b)
+	}
+	if !reflect.DeepEqual(againSaid, said) || again.Model != info.Model || !again.Updated.Equal(info.Updated) {
+		t.Errorf("round trip summary = %+v, sees %+v", again, againSaid)
+	}
+	kept, err := st.Chat("old")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, m := range kept.Messages {
+		if m.Role == "assistant" && m.Content == "" && m.Thinking == "" && len(m.ToolCalls) == 0 {
+			t.Errorf("round trip kept an empty assistant row: %+v", m)
+		}
+	}
+	if len(kept.Messages) != 3 {
+		t.Errorf("round trip kept %d messages, want 3: %+v", len(kept.Messages), kept.Messages)
+	}
+}
+
+// TestHistoryKeepsNonEmptyAssistantRows checks that a cancelled turn with only
+// the person's message survives, and that thinking-only and tool-only replies
+// are not mistaken for empty placeholders.
+func TestHistoryKeepsNonEmptyAssistantRows(t *testing.T) {
+	at := time.Now().Add(-time.Hour).Truncate(time.Second)
+	reply := at.Add(time.Minute)
+	for _, tt := range []struct {
+		name      string
+		messages  []store.Message
+		want      string
+		wantModel string
+	}{
+		{
+			"user with placeholders after",
+			[]store.Message{
+				{Role: "user", Content: "first", Model: "user-choice", CreatedAt: at, UpdatedAt: at},
+				{Role: "assistant", Model: "model-a", CreatedAt: reply, UpdatedAt: reply},
+				{Role: "assistant", Model: "model-b", CreatedAt: reply.Add(time.Minute), UpdatedAt: reply.Add(time.Minute)},
+			},
+			"user",
+			"user-choice",
+		},
+		{
+			"user with placeholder before",
+			[]store.Message{
+				{Role: "assistant", Model: "model-a", CreatedAt: at, UpdatedAt: at},
+				{Role: "user", Content: "first", Model: "user-choice", CreatedAt: reply, UpdatedAt: reply},
+				{Role: "assistant", Model: "model-b", CreatedAt: reply.Add(time.Minute), UpdatedAt: reply.Add(time.Minute)},
+			},
+			"user",
+			"user-choice",
+		},
+		{
+			"thinking only",
+			[]store.Message{
+				{Role: "user", Content: "think", CreatedAt: at, UpdatedAt: at},
+				{Role: "assistant", Thinking: "Let me look.", Model: "gemma4:12b", CreatedAt: reply, UpdatedAt: reply},
+			},
+			"user thinking end",
+			"gemma4:12b",
+		},
+		{
+			"tool only",
+			[]store.Message{
+				{Role: "user", Content: "run it", CreatedAt: at, UpdatedAt: at},
+				{Role: "assistant", Model: "gemma4:12b", CreatedAt: reply, UpdatedAt: reply, ToolCalls: []store.ToolCall{{
+					Type: "function", Function: store.ToolFunction{Name: "bash", Arguments: `{"command":"ls"}`},
+				}}},
+				{Role: "tool", ToolName: "bash", Content: "a.txt", CreatedAt: reply, UpdatedAt: reply},
+			},
+			"user tool end",
+			"gemma4:12b",
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			st := &store.Store{DBPath: filepath.Join(t.TempDir(), "db.sqlite")}
+			defer st.Close()
+			if err := st.SetChat(store.Chat{ID: "old", CreatedAt: at, Messages: tt.messages}, 0); err != nil {
+				t.Fatal(err)
+			}
+			info, blocks, said, err := newHistory(st).read("old")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := blockKinds(blocks); got != tt.want {
+				t.Fatalf("blocks = %s, want %s", got, tt.want)
+			}
+			original := tt.messages[0].Content
+			if original == "" {
+				original = tt.messages[1].Content
+			}
+			if blocks[0].Kind != "user" || blocks[0].Text != original {
+				t.Errorf("user = %+v, want %q", blocks[0], original)
+			}
+			if info.First != blocks[0].Text {
+				t.Errorf("first = %q, want %q", info.First, blocks[0].Text)
+			}
+			if len(said) == 0 || said[0].Role != "user" || said[0].Content != blocks[0].Text {
+				t.Errorf("the model sees %+v", said)
+			}
+			for _, m := range said {
+				if m.Role == "assistant" && m.Content == "" && len(m.ToolCalls) == 0 {
+					t.Errorf("the model sees an empty assistant message: %+v", said)
+				}
+			}
+			if info.Model != tt.wantModel {
+				t.Errorf("summary model = %q, want %q", info.Model, tt.wantModel)
+			}
+			if tt.want != "user" {
+				e := blocks[len(blocks)-1]
+				if e.Kind != "end" || e.Model != "gemma4:12b" || !e.Local || e.Time != reply.UnixMilli() {
+					t.Errorf("end = %+v, want gemma4:12b local at %v", e, reply)
+				}
+				if !info.Updated.Equal(reply) {
+					t.Errorf("summary = %+v, want updated %v", info, reply)
+				}
+			}
+		})
+	}
+}
+
 func TestChatMetadataKeepsMessages(t *testing.T) {
 	s := newServer(t, filepath.Join(t.TempDir(), "db.sqlite"))
 	defer s.Close()

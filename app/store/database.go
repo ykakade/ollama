@@ -666,15 +666,21 @@ func columnNotExists(err error) bool {
 func (db *database) getAllChats() ([]Chat, error) {
 	// Query chats that have messages, with the first from the user and latest update time
 	query := `
-		SELECT 
-			c.id, 
-			c.title, 
+		WITH history AS NOT MATERIALIZED (
+			SELECT id, chat_id, model_name, updated_at
+			FROM messages m
+			WHERE role != 'assistant' OR content != '' OR thinking != ''
+				OR EXISTS (SELECT 1 FROM tool_calls WHERE message_id = m.id)
+		)
+		SELECT
+			c.id,
+			c.title,
 			c.created_at,
 			COALESCE(first_msg.content, '') as first_user_content,
 			COALESCE(datetime(MAX(m.updated_at)), datetime(c.created_at)) as last_updated,
 			c.folder,
 			c.approval_mode,
-			COALESCE((SELECT model_name FROM messages WHERE chat_id = c.id AND model_name != '' ORDER BY id DESC LIMIT 1), ''),
+			COALESCE((SELECT model_name FROM history WHERE chat_id = c.id AND model_name != '' ORDER BY id DESC LIMIT 1), ''),
 			c.pinned,
 			c.archived
 		FROM chats c
@@ -684,7 +690,7 @@ func (db *database) getAllChats() ([]Chat, error) {
 			WHERE role = 'user'
 			GROUP BY chat_id
 		) first_msg ON c.id = first_msg.chat_id
-		JOIN messages m ON c.id = m.chat_id
+		JOIN history m ON c.id = m.chat_id
 		GROUP BY c.id, c.title, c.created_at, first_msg.content
 		ORDER BY last_updated DESC
 	`
